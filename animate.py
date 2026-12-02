@@ -1,4 +1,4 @@
-"""Animated Yin-Yang that morphs into two overhead whales moving in circles."""
+"""Animated Blinking Green Eye -> Pupil Zoom -> Yin-Yang -> Two Circling Overhead Whales."""
 
 from __future__ import annotations
 
@@ -12,27 +12,63 @@ from typing import List, Optional, Tuple
 
 DEFAULT_CHAR_ASPECT = 2.0
 
+# ANSI 256-color codes (with pitch-black 16 background)
+BG_BLACK = "\033[48;5;16m"
+RESET = "\033[0m"
+FG_WHITE = "\033[38;5;255m"
+FG_SILVER = "\033[38;5;250m"
+FG_GRAY = "\033[38;5;242m"
+FG_CYAN_LIGHT = "\033[38;5;159m"
+FG_CYAN_MID = "\033[38;5;116m"
+FG_GREEN_DARK = "\033[38;5;22m"
+FG_GREEN_MID = "\033[38;5;28m"
+FG_GREEN_RICH = "\033[38;5;34m"
+FG_GREEN_BRIGHT = "\033[38;5;46m"
+FG_GREEN_GLOW = "\033[38;5;82m"
+FG_GREEN_MINT = "\033[38;5;120m"
+FG_SCLERA = "\033[38;5;65m"
+
 
 class Canvas:
-    """Fixed-size 2D character buffer reused across animation frames."""
+    """Fixed-size 2D character + color buffer reused across animation frames."""
 
     def __init__(self, width: int, height: int, fill: str = " ") -> None:
         self.width = width
         self.height = height
         self.fill = fill
         self.grid: List[List[str]] = [[fill] * width for _ in range(height)]
+        self.colors: List[List[str]] = [[""] * width for _ in range(height)]
 
     def clear(self) -> None:
         fill = self.fill
-        for row in self.grid:
-            row[:] = [fill] * self.width
+        for r in range(self.height):
+            self.grid[r][:] = [fill] * self.width
+            self.colors[r][:] = [""] * self.width
 
-    def set(self, col: int, row: int, ch: str) -> None:
+    def set(self, col: int, row: int, ch: str, color: str = "") -> None:
         if 0 <= col < self.width and 0 <= row < self.height:
             self.grid[row][col] = ch
+            self.colors[row][col] = color
 
-    def to_lines(self) -> List[str]:
-        return ["".join(row).rstrip() for row in self.grid]
+    def to_lines(self, use_color: bool = False) -> List[str]:
+        if not use_color:
+            return ["".join(row).rstrip() for row in self.grid]
+
+        lines: List[str] = []
+        for r in range(self.height):
+            chars = self.grid[r]
+            cols = self.colors[r]
+            parts: List[str] = [BG_BLACK]
+            last_color = ""
+            for c in range(self.width):
+                color = cols[c]
+                if color != last_color:
+                    parts.append(color if color else FG_WHITE)
+                    last_color = color
+                parts.append(chars[c])
+            parts.append(RESET)
+            lines.append("".join(parts))
+        return lines
 
 
 def _clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
@@ -65,13 +101,8 @@ def _single_overhead_whale(
     uy: float,
     m_whale: float,
 ) -> Tuple[float, float, float, float, float, bool]:
-    """Evaluate one overhead whale in co-rotating space (head near top, body wrapping left).
-
-    m_whale: 0.0 = Yin-Yang lobe geometry, 1.0 = full overhead whale silhouette.
-    Returns (sdf, body_sdf, fin_sdf, spine_s, perp_d, is_blowhole).
-    """
+    """Evaluate one overhead whale in co-rotating space (head near top, body wrapping left)."""
     spine_r = _lerp(0.50, 0.57, m_whale)
-    # 2.24 rad (~128 deg) leaves clean water between Whale 1's tail and Whale 2's head
     arc_rad = _lerp(2.70, 2.24, m_whale)
     theta_head = _lerp(0.20, 0.16, m_whale)
 
@@ -82,9 +113,9 @@ def _single_overhead_whale(
 
     s = (theta_head - theta_unwrapped) / arc_rad
     r = math.hypot(ux, uy)
-    d = r - spine_r  # + outer side, - inner side
+    d = r - spine_r
 
-    # --- 1. Main body & rounded head ---
+    # Main body & rounded head
     s_body_end = 0.80
     s_clamped = _clamp(s, 0.0, s_body_end)
     theta_c = theta_head - s_clamped * arc_rad
@@ -103,11 +134,9 @@ def _single_overhead_whale(
         body_r = head_r * (1.0 - tail_taper * _smoothstep(0.0, 1.0, u))
 
     body_sdf = dist_spine - body_r
-
-    # --- Sprouting scale for flippers & flukes ---
     fin_grow = _smoothstep(0.20, 0.92, m_whale)
 
-    # --- 2. Broad horizontal tail fluke (at s = 0.78) ---
+    # Broad horizontal tail fluke
     fluke_sdf = 1e9
     if fin_grow > 0.01:
         base_theta = theta_head - 0.78 * arc_rad
@@ -130,12 +159,11 @@ def _single_overhead_whale(
         notch_limit = (0.10 + 0.48 * av) * fin_grow
         fluke_sdf = max(d_blade - blade_r, u_tail - notch_limit)
 
-    # --- 3. Twin symmetrical pectoral flippers (at s = 0.30) ---
+    # Twin symmetrical pectoral flippers
     outer_fin_sdf = 1e9
     inner_fin_sdf = 1e9
     if fin_grow > 0.01:
         pec_theta = theta_head - 0.30 * arc_rad
-        # Anchor deep inside spine so flippers join smoothly at every angle
         fx0 = spine_r * math.sin(pec_theta)
         fy0 = -spine_r * math.cos(pec_theta)
         fx1 = (spine_r + 0.30 * fin_grow) * math.sin(pec_theta - 0.30)
@@ -153,7 +181,6 @@ def _single_overhead_whale(
     fin_sdf = min(fluke_sdf, outer_fin_sdf, inner_fin_sdf)
     sdf = min(body_sdf, fin_sdf)
 
-    # --- 4. Blowhole on top of head ---
     bh_theta = theta_head - 0.16 * arc_rad
     bhx = spine_r * math.sin(bh_theta)
     bhy = -spine_r * math.cos(bh_theta)
@@ -177,34 +204,31 @@ def _yin_yang_is_yang(ux: float, uy: float) -> bool:
     return ux < 0.0
 
 
-def sample_frame(
+def _sample_yin_yang_whales(
     nx: float,
     ny: float,
     rot_rad: float,
     m_whale: float,
     border_thickness: float = 0.055,
-) -> str:
-    """Sample a pixel at (nx, ny) for the Yin-Yang -> 2 overhead whales scene."""
+) -> Tuple[str, str]:
+    """Sample the Yin-Yang / 2-whales coordinate space, returning (char, ansi_color)."""
     ca = math.cos(-rot_rad)
     sa = math.sin(-rot_rad)
     ux = nx * ca - ny * sa
     uy = nx * sa + ny * ca
 
-    # Pure Yin-Yang (m_whale == 0)
     if m_whale <= 0.001:
         r = math.hypot(ux, uy)
         if r > 1.0:
-            return " "
+            return " ", ""
         inner_r = 1.0 - border_thickness
         if r >= inner_r:
-            return "#"
-        return "@" if _yin_yang_is_yang(ux / inner_r, uy / inner_r) else " "
+            return "#", FG_SILVER
+        return ("@", FG_WHITE) if _yin_yang_is_yang(ux / inner_r, uy / inner_r) else (" ", "")
 
-    # Whale 1 (Yang) and Whale 2 (Yin, rotated 180 deg)
     sdf1, b1, f1, s1, d1, bh1 = _single_overhead_whale(ux, uy, m_whale)
     sdf2, b2, f2, s2, d2, bh2 = _single_overhead_whale(-ux, -uy, m_whale)
 
-    # Blend Yin-Yang disk halves smoothly into the two whales
     if m_whale < 1.0:
         r = math.hypot(ux, uy)
         inner_r = 1.0 - border_thickness
@@ -219,132 +243,263 @@ def sample_frame(
         sdf2 = _lerp(yy2_sdf, sdf2, w)
 
         if m_whale < 0.55 and inner_r <= r <= 1.0:
-            return "#" if m_whale < 0.30 else "+"
+            return ("#", FG_SILVER) if m_whale < 0.30 else ("+", FG_GRAY)
 
         dot_r = 0.16 * (1.0 - _smoothstep(0.0, 0.55, m_whale))
         if dot_r > 0.015:
             if math.hypot(ix, iy + 0.5) <= dot_r:
-                return " "
+                return " ", ""
             if math.hypot(ix, iy - 0.5) <= dot_r:
-                return "@" if m_whale < 0.35 else "+"
+                return ("@", FG_WHITE) if m_whale < 0.35 else ("+", FG_CYAN_MID)
 
     edge_w = _lerp(0.040, 0.025, m_whale)
 
-    # Whale 1 (Yang: solid bright silhouette @ / # / :)
     if sdf1 <= 0.0 and sdf1 <= sdf2:
         if bh1:
-            return "o"
+            return "o", FG_CYAN_LIGHT
         if m_whale > 0.5 and b1 < f1 and 0.22 < s1 < 0.62 and abs(d1) < 0.025:
-            return ":"
+            return ":", FG_SILVER
         if sdf1 >= -edge_w and m_whale > 0.25:
-            return "#"
-        return "@"
+            return "#", FG_SILVER
+        return "@", FG_WHITE
 
-    # Whale 2 (Yin: contrasting lighter/stippled silhouette ~ / + / :)
     if sdf2 <= 0.0:
         if m_whale < 0.18:
-            return " "
+            return " ", ""
         if bh2:
-            return "@"
+            return "@", FG_WHITE
         if m_whale > 0.5 and b2 < f2 and 0.22 < s2 < 0.62 and abs(d2) < 0.025:
-            return ":"
+            return ":", FG_CYAN_LIGHT
         if sdf2 >= -edge_w:
-            return "+" if m_whale > 0.35 else "."
-        return "~" if m_whale > 0.45 else "."
+            return ("+", FG_CYAN_MID) if m_whale > 0.35 else (".", FG_GRAY)
+        return ("~", FG_CYAN_LIGHT) if m_whale > 0.45 else (".", FG_GRAY)
 
-    return " "
+    return " ", ""
 
 
-def timeline_params(elapsed: float, morph_end: float = 10.0) -> Tuple[float, float]:
-    """Map elapsed seconds -> (rot_rad, m_whale).
+def sample_scene(
+    nx: float,
+    ny: float,
+    max_nx: float,
+    zoom: float,
+    blink_open: float,
+    rot_rad: float,
+    m_whale: float,
+    border_thickness: float = 0.055,
+) -> Tuple[str, str]:
+    """Sample a pixel across the full Eye -> Pupil Zoom -> Yin-Yang -> Whales scene."""
+    PUPIL_R = 0.22
+    IRIS_R = 0.56
+
+    # Coordinates in zoomed eye space
+    ex = nx / zoom
+    ey = ny / zoom
+    r_eye = math.hypot(ex, ey)
+
+    # Almond eyelid boundary in zoomed space
+    eye_w = min(1.52, max(1.05, max_nx * 0.90))
+    if abs(ex) <= eye_w:
+        u_lid = ex / eye_w
+        # Smooth almond curve; blink_open in [0, 1] closes top & bottom lids together
+        lid_y = blink_open * 0.72 * (1.0 - u_lid * u_lid)
+        lid_thickness = 0.065
+
+        # Closed eyelid seam during blink peak
+        if blink_open <= 0.06:
+            if abs(ey) <= 0.045:
+                return "=", FG_GREEN_RICH
+            return " ", ""
+
+        # Outside eyelids -> pitch black background
+        if abs(ey) > lid_y:
+            # Subtle upper eyelashes along lid rim
+            if 0.0 < (-ey - lid_y) < 0.09 and abs(u_lid) < 0.72 and int((ex + 3.0) * 9.0) % 2 == 0:
+                return ("/" if ex < 0 else "\\"), FG_GREEN_DARK
+            return " ", ""
+
+        # Eyelid rim
+        if abs(ey) >= lid_y - lid_thickness:
+            return "#", FG_GREEN_RICH if ey < 0 else FG_GREEN_MID
+
+        # --- Inside the open eye ---
+        # 1. Pupil region (contains the Yin-Yang / morphing whales!)
+        if r_eye <= PUPIL_R:
+            px = ex / PUPIL_R
+            py = ey / PUPIL_R
+            ch, col = _sample_yin_yang_whales(
+                px, py, rot_rad=rot_rad, m_whale=m_whale, border_thickness=border_thickness
+            )
+            if ch != " ":
+                return ch, col
+            return " ", ""
+
+        # Fade out iris/sclera into black space as camera finishes zooming into the pupil
+        iris_visibility = 1.0 - _smoothstep(2.9, 4.4, zoom)
+        if iris_visibility <= 0.02:
+            return " ", ""
+
+        # 2. Massive Green Iris (radial emerald fibers)
+        if r_eye <= IRIS_R:
+            # Specular catchlight on upper-left iris
+            if zoom < 2.6 and math.hypot(ex + 0.22, ey + 0.18) <= 0.055:
+                return "*", FG_WHITE
+
+            # Inner pupil collar
+            if r_eye < PUPIL_R + 0.038:
+                return "+", FG_GREEN_DARK
+
+            # Outer limbal ring
+            if r_eye > IRIS_R - 0.058:
+                return "#", FG_GREEN_DARK
+
+            ang = math.atan2(ey, ex)
+            fiber = 0.5 + 0.5 * math.sin(18.0 * ang + 1.8 * math.sin(7.0 * ang + r_eye * 9.0))
+            radial_fade = 1.0 - abs((r_eye - PUPIL_R) / (IRIS_R - PUPIL_R) - 0.45) * 0.7
+
+            abs_c, abs_s = abs(math.cos(ang)), abs(math.sin(ang))
+            if abs_c > 0.85:
+                fchar = "-"
+            elif abs_s > 0.85:
+                fchar = "|"
+            elif (ex * ey) > 0:
+                fchar = "\\"
+            else:
+                fchar = "/"
+
+            score = (fiber * 0.7 + radial_fade * 0.3) * iris_visibility
+            if score > 0.78:
+                return fchar if fiber > 0.65 else "*", FG_GREEN_GLOW
+            if score > 0.58:
+                return fchar, FG_GREEN_BRIGHT
+            if score > 0.38:
+                return fchar if fiber > 0.45 else ":", FG_GREEN_RICH
+            if score > 0.18:
+                return ":", FG_GREEN_MID
+            return " ", ""
+
+        # 3. Sclera (muted dark-green-tinted eye corners against black background)
+        if abs(ex) < eye_w * 0.99 and iris_visibility > 0.25:
+            if ey < -lid_y * 0.55:
+                return ".", FG_GREEN_DARK
+            return ".", FG_SCLERA
+        return " ", ""
+
+    # Once zoomed past the pupil (zoom >= 1/PUPIL_R), the Yin-Yang / whales fill the view
+    if zoom >= (1.0 / PUPIL_R) * 0.98:
+        px = ex / PUPIL_R
+        py = ey / PUPIL_R
+        return _sample_yin_yang_whales(
+            px, py, rot_rad=rot_rad, m_whale=m_whale, border_thickness=border_thickness
+        )
+
+    return " ", ""
+
+
+def timeline_params(
+    elapsed: float,
+    eye_duration: float = 3.6,
+    zoom_duration: float = 3.2,
+    morph_duration: float = 5.6,
+) -> Tuple[float, float, float, float]:
+    """Map elapsed seconds -> (zoom, blink_open, rot_rad, m_whale).
 
     Timeline:
-      0.00 - 0.14 * morph_end: Static Yin-Yang hold
-      0.14 - 0.34 * morph_end: Yin-Yang spins up smoothly
-      0.34 - 1.00 * morph_end: Morphs into 2 overhead whales swimming in circles
-      After morph_end:         Overhead whales keep circling smoothly forever
+      0.0 -> eye_duration:           Massive green eye blinks twice
+      + zoom_duration:               Smooth exponential zoom into Yin-Yang pupil
+      + morph_duration:              Yin-Yang spins and morphs into 2 overhead whales
+      afterwards:                    Overhead whales swim in circles forever
     """
-    if elapsed <= morph_end:
-        p = elapsed / morph_end
+    t_zoom_start = eye_duration
+    t_morph_start = t_zoom_start + zoom_duration
+    t_orbit_start = t_morph_start + morph_duration
+
+    PUPIL_R = 0.22
+    TARGET_ZOOM = 1.0 / PUPIL_R  # ~4.545x so pupil r=0.22 becomes r=1.0
+
+    # --- 1. Blinking during eye phase ---
+    blink_open = 1.0
+    if elapsed < t_zoom_start:
+        for b_center in (0.95, 2.35):
+            dt = abs(elapsed - b_center)
+            if dt < 0.24:
+                # Smooth close & reopen
+                blink_open = min(blink_open, _smoothstep(0.02, 0.24, dt))
+
+    # --- 2. Exponential zoom into the pupil ---
+    if elapsed <= t_zoom_start:
+        zoom = 1.0
+    elif elapsed < t_morph_start:
+        zp = _smoothstep(t_zoom_start, t_morph_start, elapsed)
+        zoom = math.exp(_lerp(0.0, math.log(TARGET_ZOOM), zp))
     else:
-        extra = elapsed - morph_end
-        rot = 2.0 * math.pi * (1.15 + extra * 0.22)
-        return rot, 1.0
+        zoom = TARGET_ZOOM
 
-    spin_p = max(0.0, (p - 0.14) / 0.86)
-    rot = 2.0 * math.pi * 1.15 * (
-        spin_p * spin_p if spin_p < 0.30 else (0.09 + (spin_p - 0.30) * 1.30)
-    )
-    m_whale = _smoothstep(0.36, 0.92, p)
-    return rot, m_whale
+    # --- 3. Spin & morph Yin-Yang -> Overhead Whales ---
+    if elapsed <= t_morph_start:
+        rot_rad = 0.0
+        m_whale = 0.0
+    elif elapsed < t_orbit_start:
+        mp = (elapsed - t_morph_start) / morph_duration
+        # Spin ramps up smoothly during morph
+        rot_rad = 2.0 * math.pi * 0.95 * (mp * mp if mp < 0.35 else (0.1225 + (mp - 0.35) * 1.35))
+        m_whale = _smoothstep(0.18, 0.88, mp)
+    else:
+        extra = elapsed - t_orbit_start
+        rot_rad = 2.0 * math.pi * (0.95 + extra * 0.22)
+        m_whale = 1.0
 
-
-def _canvas_dimensions(
-    cols: int,
-    rows: int,
-    radius: Optional[float] = None,
-    char_aspect: float = DEFAULT_CHAR_ASPECT,
-) -> Tuple[int, int]:
-    if radius is None:
-        max_ry = max(6.0, (rows - 4) / 2.0)
-        max_rx_as_ry = max(6.0, (cols - 6) / (2.0 * char_aspect))
-        radius = min(max_ry, max_rx_as_ry)
-
-    height = max(12, int(round(radius * 2)))
-    if height % 2 == 1:
-        height += 1
-    width = max(24, int(round(radius * 2 * char_aspect)))
-    if width % 2 == 1:
-        width += 1
-    return width, height
+    return zoom, blink_open, rot_rad, m_whale
 
 
 def render_scene(
     cols: int,
     rows: int,
+    zoom: float,
+    blink_open: float,
     rot_rad: float,
     m_whale: float,
     radius: Optional[float] = None,
     char_aspect: float = DEFAULT_CHAR_ASPECT,
-    center_vertical: bool = True,
+    use_color: bool = True,
     canvas: Optional[Canvas] = None,
 ) -> List[str]:
-    """Render a centered frame into a fixed-size Canvas and return padded lines."""
-    if canvas is None:
-        width, height = _canvas_dimensions(cols, rows, radius=radius, char_aspect=char_aspect)
-        canvas = Canvas(width, height)
+    """Render into a full-viewport fixed-size Canvas and return display lines."""
+    target_w = max(40, cols)
+    target_h = max(16, rows - 1)
+    if canvas is None or canvas.width != target_w or canvas.height != target_h:
+        canvas = Canvas(target_w, target_h)
     else:
         canvas.clear()
-        width, height = canvas.width, canvas.height
 
-    cy = (height - 1) / 2.0
-    cx = (width - 1) / 2.0
-    norm_ry = height / 2.0
-    norm_rx = width / 2.0
-    border_thickness = max(0.055, 0.65 / norm_ry)
+    if radius is None:
+        scale_y = max(6.0, (canvas.height - 2) / 2.0)
+    else:
+        scale_y = radius
+    scale_x = scale_y * char_aspect
 
-    for row in range(height):
-        ny = (row - cy) / norm_ry
-        for col in range(width):
-            ch = sample_frame(
-                (col - cx) / norm_rx,
+    cy = (canvas.height - 1) / 2.0
+    cx = (canvas.width - 1) / 2.0
+    max_nx = (canvas.width / 2.0) / scale_x
+    border_thickness = max(0.055, 0.65 / scale_y)
+
+    for row in range(canvas.height):
+        ny = (row - cy) / scale_y
+        for col in range(canvas.width):
+            nx = (col - cx) / scale_x
+            ch, color = sample_scene(
+                nx,
                 ny,
+                max_nx=max_nx,
+                zoom=zoom,
+                blink_open=blink_open,
                 rot_rad=rot_rad,
                 m_whale=m_whale,
                 border_thickness=border_thickness,
             )
-            if ch != canvas.fill:
-                canvas.set(col, row, ch)
+            if ch != canvas.fill or color:
+                canvas.set(col, row, ch, color)
 
-    art_lines = canvas.to_lines()
-    left_pad = max(0, (cols - width) // 2)
-    top_pad = max(0, (rows - len(art_lines)) // 2) if center_vertical else 0
-
-    centered: List[str] = [""] * top_pad
-    pad_str = " " * left_pad
-    for line in art_lines:
-        centered.append(f"{pad_str}{line}" if line else "")
-    return centered
+    return canvas.to_lines(use_color=use_color)
 
 
 def get_terminal_size() -> Tuple[int, int]:
@@ -354,7 +509,7 @@ def get_terminal_size() -> Tuple[int, int]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Animate Yin-Yang morphing into two circling overhead whales."
+        description="Animate a blinking green eye zooming into a Yin-Yang pupil -> two circling overhead whales."
     )
     parser.add_argument(
         "--fps",
@@ -363,16 +518,10 @@ def main() -> None:
         help="Frames per second (default: 18).",
     )
     parser.add_argument(
-        "--duration",
-        type=float,
-        default=10.0,
-        help="Seconds for the Yin-Yang -> overhead whales morph (default: 10).",
-    )
-    parser.add_argument(
         "--radius",
         type=float,
         default=None,
-        help="Vertical half-height in terminal rows (auto-fit if omitted).",
+        help="Vertical half-height scale in terminal rows (auto-fit if omitted).",
     )
     parser.add_argument(
         "--aspect",
@@ -381,31 +530,42 @@ def main() -> None:
         help="Character height-to-width ratio (default: 2.0).",
     )
     parser.add_argument(
+        "--no-color",
+        action="store_true",
+        help="Disable ANSI colors.",
+    )
+    parser.add_argument(
         "--stages",
         action="store_true",
-        help="Print key static snapshots of the animation and exit.",
+        help="Print key static snapshots of each animation stage and exit.",
     )
     args = parser.parse_args()
+
+    use_color = not args.no_color
 
     if args.stages:
         cols, rows = get_terminal_size()
         stages = [
-            ("Stage 1: Static Yin-Yang", 0.0, 0.0),
-            ("Stage 2: Morphing Yin-Yang -> Whales", 0.9, 0.55),
-            ("Stage 3: Two Overhead Whales Circling (0 deg)", 0.0, 1.0),
-            ("Stage 4: Two Overhead Whales Circling (60 deg)", math.radians(60), 1.0),
-            ("Stage 5: Two Overhead Whales Circling (120 deg)", math.radians(120), 1.0),
+            ("Stage 1: Massive Green Eye (Open)", 0.2),
+            ("Stage 2: Eye Blinking (Closed)", 0.95),
+            ("Stage 3: Zooming Into Yin-Yang Pupil", 5.2),
+            ("Stage 4: Revealed Yin-Yang", 6.8),
+            ("Stage 5: Morphing Into Overhead Whales", 9.6),
+            ("Stage 6: Two Overhead Whales Circling", 14.0),
         ]
-        for title, rot, mw in stages:
-            print(f"=== {title} ===")
+        for title, t_val in stages:
+            zoom, blink_open, rot_rad, m_whale = timeline_params(t_val)
+            print(f"=== {title} (t={t_val}s) ===")
             lines = render_scene(
                 cols,
                 rows,
-                rot_rad=rot,
-                m_whale=mw,
+                zoom=zoom,
+                blink_open=blink_open,
+                rot_rad=rot_rad,
+                m_whale=m_whale,
                 radius=args.radius or 10.0,
                 char_aspect=args.aspect,
-                center_vertical=False,
+                use_color=use_color and sys.stdout.isatty(),
             )
             print("\n".join(lines))
             print()
@@ -414,8 +574,7 @@ def main() -> None:
     frame_dt = 1.0 / max(1.0, args.fps)
     start = time.monotonic()
     cols, rows = get_terminal_size()
-    cw, ch_h = _canvas_dimensions(cols, rows, radius=args.radius, char_aspect=args.aspect)
-    canvas = Canvas(cw, ch_h)
+    canvas = Canvas(max(40, cols), max(16, rows - 1))
 
     if sys.stdout.isatty():
         sys.stdout.write("\033[?25l\033[2J")
@@ -426,23 +585,24 @@ def main() -> None:
             t0 = time.monotonic()
             elapsed = t0 - start
             cols, rows = get_terminal_size()
-            nw, nh = _canvas_dimensions(cols, rows, radius=args.radius, char_aspect=args.aspect)
-            if nw != canvas.width or nh != canvas.height:
-                canvas = Canvas(nw, nh)
+            target_w, target_h = max(40, cols), max(16, rows - 1)
+            if canvas.width != target_w or canvas.height != target_h:
+                canvas = Canvas(target_w, target_h)
 
-            rot_rad, m_whale = timeline_params(elapsed, morph_end=args.duration)
+            zoom, blink_open, rot_rad, m_whale = timeline_params(elapsed)
             lines = render_scene(
                 cols,
                 rows,
+                zoom=zoom,
+                blink_open=blink_open,
                 rot_rad=rot_rad,
                 m_whale=m_whale,
                 radius=args.radius,
                 char_aspect=args.aspect,
+                use_color=use_color,
                 canvas=canvas,
             )
-            while len(lines) < rows - 1:
-                lines.append("")
-            frame_str = "\033[H" + "\033[K\n".join(lines[: rows - 1]) + "\033[K"
+            frame_str = "\033[H" + "\n".join(lines)
             sys.stdout.write(frame_str)
             sys.stdout.flush()
 
@@ -453,7 +613,7 @@ def main() -> None:
         pass
     finally:
         if sys.stdout.isatty():
-            sys.stdout.write("\033[?25h\033[0m\n")
+            sys.stdout.write(f"\033[?25h{RESET}\n")
             sys.stdout.flush()
 
 
