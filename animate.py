@@ -13,6 +13,28 @@ from typing import List, Optional, Tuple
 DEFAULT_CHAR_ASPECT = 2.0
 
 
+class Canvas:
+    """Fixed-size 2D character buffer reused across animation frames."""
+
+    def __init__(self, width: int, height: int, fill: str = " ") -> None:
+        self.width = width
+        self.height = height
+        self.fill = fill
+        self.grid: List[List[str]] = [[fill] * width for _ in range(height)]
+
+    def clear(self) -> None:
+        fill = self.fill
+        for row in self.grid:
+            row[:] = [fill] * self.width
+
+    def set(self, col: int, row: int, ch: str) -> None:
+        if 0 <= col < self.width and 0 <= row < self.height:
+            self.grid[row][col] = ch
+
+    def to_lines(self) -> List[str]:
+        return ["".join(row).rstrip() for row in self.grid]
+
+
 def _clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
     return lo if x < lo else (hi if x > hi else x)
 
@@ -257,16 +279,12 @@ def timeline_params(elapsed: float, morph_end: float = 10.0) -> Tuple[float, flo
     return rot, m_whale
 
 
-def render_scene(
+def _canvas_dimensions(
     cols: int,
     rows: int,
-    rot_rad: float,
-    m_whale: float,
     radius: Optional[float] = None,
     char_aspect: float = DEFAULT_CHAR_ASPECT,
-    center_vertical: bool = True,
-) -> List[str]:
-    """Render a centered frame into a list of strings."""
+) -> Tuple[int, int]:
     if radius is None:
         max_ry = max(6.0, (rows - 4) / 2.0)
         max_rx_as_ry = max(6.0, (cols - 6) / (2.0 * char_aspect))
@@ -278,6 +296,26 @@ def render_scene(
     width = max(24, int(round(radius * 2 * char_aspect)))
     if width % 2 == 1:
         width += 1
+    return width, height
+
+
+def render_scene(
+    cols: int,
+    rows: int,
+    rot_rad: float,
+    m_whale: float,
+    radius: Optional[float] = None,
+    char_aspect: float = DEFAULT_CHAR_ASPECT,
+    center_vertical: bool = True,
+    canvas: Optional[Canvas] = None,
+) -> List[str]:
+    """Render a centered frame into a fixed-size Canvas and return padded lines."""
+    if canvas is None:
+        width, height = _canvas_dimensions(cols, rows, radius=radius, char_aspect=char_aspect)
+        canvas = Canvas(width, height)
+    else:
+        canvas.clear()
+        width, height = canvas.width, canvas.height
 
     cy = (height - 1) / 2.0
     cx = (width - 1) / 2.0
@@ -285,21 +323,20 @@ def render_scene(
     norm_rx = width / 2.0
     border_thickness = max(0.055, 0.65 / norm_ry)
 
-    art_lines: List[str] = []
     for row in range(height):
         ny = (row - cy) / norm_ry
-        chars = [
-            sample_frame(
+        for col in range(width):
+            ch = sample_frame(
                 (col - cx) / norm_rx,
                 ny,
                 rot_rad=rot_rad,
                 m_whale=m_whale,
                 border_thickness=border_thickness,
             )
-            for col in range(width)
-        ]
-        art_lines.append("".join(chars).rstrip())
+            if ch != canvas.fill:
+                canvas.set(col, row, ch)
 
+    art_lines = canvas.to_lines()
     left_pad = max(0, (cols - width) // 2)
     top_pad = max(0, (rows - len(art_lines)) // 2) if center_vertical else 0
 
@@ -376,6 +413,9 @@ def main() -> None:
 
     frame_dt = 1.0 / max(1.0, args.fps)
     start = time.monotonic()
+    cols, rows = get_terminal_size()
+    cw, ch_h = _canvas_dimensions(cols, rows, radius=args.radius, char_aspect=args.aspect)
+    canvas = Canvas(cw, ch_h)
 
     if sys.stdout.isatty():
         sys.stdout.write("\033[?25l\033[2J")
@@ -386,6 +426,10 @@ def main() -> None:
             t0 = time.monotonic()
             elapsed = t0 - start
             cols, rows = get_terminal_size()
+            nw, nh = _canvas_dimensions(cols, rows, radius=args.radius, char_aspect=args.aspect)
+            if nw != canvas.width or nh != canvas.height:
+                canvas = Canvas(nw, nh)
+
             rot_rad, m_whale = timeline_params(elapsed, morph_end=args.duration)
             lines = render_scene(
                 cols,
@@ -394,6 +438,7 @@ def main() -> None:
                 m_whale=m_whale,
                 radius=args.radius,
                 char_aspect=args.aspect,
+                canvas=canvas,
             )
             while len(lines) < rows - 1:
                 lines.append("")
