@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import random
 import shutil
 import sys
 import time
@@ -16,6 +17,8 @@ DEFAULT_CHAR_ASPECT = 2.0
 BG_BLACK = "\033[48;5;16m"
 RESET = "\033[0m"
 FG_WHITE = "\033[38;5;255m"
+FG_GLOW_CORE = "\033[1;38;5;231m"
+FG_GLOW_HALO = "\033[38;5;194m"
 FG_SILVER = "\033[38;5;250m"
 FG_GRAY = "\033[38;5;242m"
 # Fire palette (bright orange / ember / gold)
@@ -28,8 +31,9 @@ FG_ICE_BRIGHT = "\033[38;5;117m"
 FG_ICE_EDGE = "\033[38;5;39m"
 FG_ICE_FROST = "\033[38;5;195m"
 FG_ICE_DEEP = "\033[38;5;75m"
-# Eye green palette
+# Eye & animal-skin green palette
 FG_GREEN_DARK = "\033[38;5;22m"
+FG_GREEN_SKIN = "\033[38;5;23m"
 FG_GREEN_MID = "\033[38;5;28m"
 FG_GREEN_RICH = "\033[38;5;34m"
 FG_GREEN_BRIGHT = "\033[38;5;46m"
@@ -298,6 +302,76 @@ def _sample_yin_yang_whales(
     return " ", ""
 
 
+def _init_particles(seed: int = 77, count: int = 56) -> List[Tuple[float, float, float, float, float, float, float]]:
+    """Generate seeded peripheral particles: (angle, r_start, r_end, speed, phase, freq, t_phase)."""
+    rng = random.Random(seed)
+    particles = []
+    for _ in range(count):
+        particles.append((
+            rng.uniform(0.0, 2.0 * math.pi),
+            rng.uniform(1.42, 1.98),
+            rng.uniform(0.62, 0.88),
+            rng.uniform(0.14, 0.28),
+            rng.uniform(0.0, 1.0),
+            rng.uniform(2.6, 5.8),
+            rng.uniform(0.0, 2.0 * math.pi),
+        ))
+    return particles
+
+
+_PARTICLES = _init_particles()
+
+
+def _sample_animal_skin(ex: float, ey: float, eye_w: float, lid_y: float, zoom: float) -> Tuple[str, str]:
+    """Render close-up green animal scale/fur texture around the eye socket."""
+    bg_vis = 1.0 - _smoothstep(1.9, 3.6, zoom)
+    if bg_vis <= 0.04:
+        return " ", ""
+
+    # Elliptical distance around the eye socket
+    socket_r = math.hypot(ex / eye_w, ey / 0.72)
+    d_socket = socket_r - 1.0
+
+    # Brow/lid scale fold right around the eye socket
+    if d_socket < 0.22:
+        ridge = math.sin(d_socket * 38.0 + math.sin(ex * 5.0) * 1.4)
+        if ridge > 0.35:
+            ch = "~" if abs(ex) < eye_w * 0.7 else ("/" if ex * ey > 0 else "\\")
+            return ch, FG_GREEN_MID if bg_vis > 0.5 else FG_GREEN_DARK
+        if ridge > -0.25:
+            return ",", FG_GREEN_DARK
+        return " ", ""
+
+    # Wider close-up staggered diamond animal scales / fur tufts
+    # Slight radial & organic warp so scales wrap naturally around the face
+    wx = ex * 5.2 + 0.35 * math.sin(ey * 3.4)
+    wy = ey * 7.4 + 0.35 * math.cos(ex * 2.6)
+    row_idx = math.floor(wy)
+    fx = (wx + (0.5 if int(row_idx) % 2 else 0.0)) % 1.0
+    fy = wy % 1.0
+
+    # Distance from staggered diamond scale boundary
+    diamond = abs(fx - 0.5) + abs(fy - 0.5)
+    # Organic variation per scale cell
+    cell_var = 0.5 + 0.5 * math.sin(math.floor(wx) * 12.9898 + row_idx * 78.233)
+
+    if diamond > 0.76:
+        # Scale rim / fur contour
+        if fx < 0.42:
+            ch = "/" if fy < 0.5 else "\\"
+        elif fx > 0.58:
+            ch = "\\" if fy < 0.5 else "/"
+        else:
+            ch = "v" if fy > 0.5 else "^"
+        col = FG_GREEN_MID if (cell_var > 0.65 and bg_vis > 0.55) else FG_GREEN_DARK
+        return ch, col
+    if diamond > 0.48 and cell_var > 0.35:
+        return ("~" if cell_var > 0.72 else ":"), FG_GREEN_SKIN
+    if cell_var > 0.78:
+        return ".", FG_GREEN_DARK
+    return " ", ""
+
+
 def sample_scene(
     nx: float,
     ny: float,
@@ -325,18 +399,17 @@ def sample_scene(
         lid_y = blink_open * 0.72 * (1.0 - u_lid * u_lid)
         lid_thickness = 0.065
 
-        # Closed eyelid seam during blink peak
+        # Closed eyelid seam during blink peak (with green animal-skin lid above/below)
         if blink_open <= 0.06:
             if abs(ey) <= 0.045:
                 return "=", FG_GREEN_RICH
-            return " ", ""
+            return _sample_animal_skin(ex, ey, eye_w, lid_y, zoom)
 
-        # Outside eyelids -> pitch black background
+        # Outside eyelids -> close-up green animal skin & eyelashes
         if abs(ey) > lid_y:
-            # Subtle upper eyelashes along lid rim
             if 0.0 < (-ey - lid_y) < 0.09 and abs(u_lid) < 0.72 and int((ex + 3.0) * 9.0) % 2 == 0:
-                return ("/" if ex < 0 else "\\"), FG_GREEN_DARK
-            return " ", ""
+                return ("/" if ex < 0 else "\\"), FG_GREEN_MID
+            return _sample_animal_skin(ex, ey, eye_w, lid_y, zoom)
 
         # Eyelid rim
         if abs(ey) >= lid_y - lid_thickness:
@@ -398,7 +471,7 @@ def sample_scene(
                 return ":", FG_GREEN_MID
             return " ", ""
 
-        # 3. Sclera (muted dark-green-tinted eye corners against black background)
+        # 3. Sclera (muted dark-green-tinted eye corners)
         if abs(ex) < eye_w * 0.99 and iris_visibility > 0.25:
             if ey < -lid_y * 0.55:
                 return ".", FG_GREEN_DARK
@@ -413,7 +486,65 @@ def sample_scene(
             px, py, rot_rad=rot_rad, m_whale=m_whale, border_thickness=border_thickness
         )
 
-    return " ", ""
+    # Outer periphery beyond eye_w -> green animal skin texture
+    return _sample_animal_skin(ex, ey, eye_w, 0.0, zoom)
+
+
+def _draw_glowing_particles(
+    canvas: Canvas,
+    elapsed: float,
+    zoom: float,
+    cx: float,
+    cy: float,
+    scale_x: float,
+    scale_y: float,
+) -> None:
+    """Overlay glowing bright-white pixels moving inward from the periphery."""
+    vis = 1.0 - _smoothstep(2.4, 3.9, zoom)
+    if vis <= 0.03:
+        return
+
+    for angle, r_start, r_end, speed, phase, freq, t_phase in _PARTICLES:
+        prog = (phase + elapsed * speed) % 1.0
+        # Slight inward acceleration and gentle organic drift
+        r = _lerp(r_start, r_end, prog ** 1.15)
+        a = angle + 0.07 * math.sin(elapsed * 1.3 + phase * 6.28)
+        nx = r * math.cos(a) * 1.18 * zoom
+        ny = r * math.sin(a) * 0.66 * zoom
+
+        col = int(round(cx + nx * scale_x))
+        row = int(round(cy + ny * scale_y))
+        if not (0 <= col < canvas.width and 0 <= row < canvas.height):
+            continue
+
+        # Keep the eye interior, iris, and eyelid rim crisp (only glow on peripheral skin/black)
+        if canvas.colors[row][col] not in ("", FG_GREEN_DARK, FG_GREEN_SKIN, FG_GREEN_MID):
+            continue
+
+        # Smooth fade in at periphery, fade out near center, plus pulsing glow
+        edge_fade = _smoothstep(0.0, 0.14, prog) * (1.0 - _smoothstep(0.76, 1.0, prog))
+        pulse = 0.45 + 0.55 * (0.5 + 0.5 * math.sin(elapsed * freq + t_phase))
+        glow = pulse * edge_fade * vis
+        if glow < 0.16:
+            continue
+
+        # Soft 1-cell halo on surrounding cells when glowing brightly
+        if glow > 0.58:
+            for dc, dr in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nc, nr = col + dc, row + dr
+                if 0 <= nc < canvas.width and 0 <= nr < canvas.height:
+                    existing_col = canvas.colors[nr][nc]
+                    # Avoid overwriting bright eye iris/pupil details
+                    if existing_col in ("", FG_GREEN_DARK, FG_GREEN_SKIN, FG_GREEN_MID):
+                        canvas.set(nc, nr, ".", FG_GLOW_HALO)
+
+        if glow > 0.72:
+            core_ch = "*"
+        elif glow > 0.44:
+            core_ch = "+"
+        else:
+            core_ch = "."
+        canvas.set(col, row, core_ch, FG_GLOW_CORE)
 
 
 def timeline_params(
@@ -479,6 +610,7 @@ def render_scene(
     blink_open: float,
     rot_rad: float,
     m_whale: float,
+    elapsed: float = 0.0,
     radius: Optional[float] = None,
     char_aspect: float = DEFAULT_CHAR_ASPECT,
     use_color: bool = True,
@@ -519,6 +651,16 @@ def render_scene(
             )
             if ch != canvas.fill or color:
                 canvas.set(col, row, ch, color)
+
+    _draw_glowing_particles(
+        canvas,
+        elapsed=elapsed,
+        zoom=zoom,
+        cx=cx,
+        cy=cy,
+        scale_x=scale_x,
+        scale_y=scale_y,
+    )
 
     return canvas.to_lines(use_color=use_color)
 
@@ -584,6 +726,7 @@ def main() -> None:
                 blink_open=blink_open,
                 rot_rad=rot_rad,
                 m_whale=m_whale,
+                elapsed=t_val,
                 radius=args.radius or 10.0,
                 char_aspect=args.aspect,
                 use_color=use_color and sys.stdout.isatty(),
@@ -618,6 +761,7 @@ def main() -> None:
                 blink_open=blink_open,
                 rot_rad=rot_rad,
                 m_whale=m_whale,
+                elapsed=elapsed,
                 radius=args.radius,
                 char_aspect=args.aspect,
                 use_color=use_color,
