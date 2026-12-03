@@ -18,8 +18,17 @@ RESET = "\033[0m"
 FG_WHITE = "\033[38;5;255m"
 FG_SILVER = "\033[38;5;250m"
 FG_GRAY = "\033[38;5;242m"
-FG_CYAN_LIGHT = "\033[38;5;159m"
-FG_CYAN_MID = "\033[38;5;116m"
+# Fire palette (bright orange / ember / gold)
+FG_FIRE_BRIGHT = "\033[38;5;208m"
+FG_FIRE_EDGE = "\033[38;5;202m"
+FG_FIRE_GOLD = "\033[38;5;220m"
+FG_FIRE_SPARK = "\033[38;5;228m"
+# Ice palette (icy blue / glacier / frost)
+FG_ICE_BRIGHT = "\033[38;5;117m"
+FG_ICE_EDGE = "\033[38;5;39m"
+FG_ICE_FROST = "\033[38;5;195m"
+FG_ICE_DEEP = "\033[38;5;75m"
+# Eye green palette
 FG_GREEN_DARK = "\033[38;5;22m"
 FG_GREEN_MID = "\033[38;5;28m"
 FG_GREEN_RICH = "\033[38;5;34m"
@@ -250,29 +259,41 @@ def _sample_yin_yang_whales(
             if math.hypot(ix, iy + 0.5) <= dot_r:
                 return " ", ""
             if math.hypot(ix, iy - 0.5) <= dot_r:
-                return ("@", FG_WHITE) if m_whale < 0.35 else ("+", FG_CYAN_MID)
+                return ("@", FG_WHITE) if m_whale < 0.35 else ("+", FG_ICE_EDGE)
 
     edge_w = _lerp(0.040, 0.025, m_whale)
 
+    # Whale 1: Fire (transitions from white Yin-Yang -> bright orange/gold/ember)
     if sdf1 <= 0.0 and sdf1 <= sdf2:
         if bh1:
-            return "o", FG_CYAN_LIGHT
+            return "o", FG_FIRE_SPARK
         if m_whale > 0.5 and b1 < f1 and 0.22 < s1 < 0.62 and abs(d1) < 0.025:
-            return ":", FG_SILVER
+            return ":", FG_FIRE_GOLD
         if sdf1 >= -edge_w and m_whale > 0.25:
-            return "#", FG_SILVER
+            return "#", FG_FIRE_EDGE if m_whale > 0.45 else FG_SILVER
+        if m_whale > 0.45:
+            return "@", FG_FIRE_BRIGHT
+        if m_whale > 0.25:
+            return "@", FG_FIRE_GOLD
         return "@", FG_WHITE
 
+    # Whale 2: Ice (emerges from dark half -> icy blue/glacier/frost)
     if sdf2 <= 0.0:
         if m_whale < 0.18:
             return " ", ""
         if bh2:
-            return "@", FG_WHITE
+            return "@", FG_ICE_FROST
         if m_whale > 0.5 and b2 < f2 and 0.22 < s2 < 0.62 and abs(d2) < 0.025:
-            return ":", FG_CYAN_LIGHT
+            return ":", FG_ICE_FROST
         if sdf2 >= -edge_w:
-            return ("+", FG_CYAN_MID) if m_whale > 0.35 else (".", FG_GRAY)
-        return ("~", FG_CYAN_LIGHT) if m_whale > 0.45 else (".", FG_GRAY)
+            if m_whale > 0.45:
+                return "+", FG_ICE_EDGE
+            if m_whale > 0.30:
+                return "+", FG_ICE_DEEP
+            return ".", FG_GRAY
+        if m_whale > 0.45:
+            return "~", FG_ICE_BRIGHT
+        return ".", FG_ICE_DEEP if m_whale > 0.30 else FG_GRAY
 
     return " ", ""
 
