@@ -31,6 +31,12 @@ FG_ICE_BRIGHT = "\033[38;5;117m"
 FG_ICE_EDGE = "\033[38;5;39m"
 FG_ICE_FROST = "\033[38;5;195m"
 FG_ICE_DEEP = "\033[38;5;75m"
+# Water flood palette (ocean blue particles & foam)
+FG_WATER_DEEP = "\033[38;5;25m"
+FG_WATER_MID = "\033[38;5;33m"
+FG_WATER_BRIGHT = "\033[38;5;39m"
+FG_WATER_SPARK = "\033[38;5;81m"
+FG_WATER_FOAM = "\033[38;5;159m"
 # Eye & animal-skin green palette
 FG_GREEN_DARK = "\033[38;5;22m"
 FG_GREEN_SKIN = "\033[38;5;23m"
@@ -113,10 +119,11 @@ def _single_overhead_whale(
     ux: float,
     uy: float,
     m_whale: float,
+    arc_rad_override: Optional[float] = None,
 ) -> Tuple[float, float, float, float, float, bool]:
     """Evaluate one overhead whale in co-rotating space (head near top, body wrapping left)."""
     spine_r = _lerp(0.50, 0.57, m_whale)
-    arc_rad = _lerp(2.70, 2.24, m_whale)
+    arc_rad = arc_rad_override if arc_rad_override is not None else _lerp(2.70, 2.24, m_whale)
     theta_head = _lerp(0.20, 0.16, m_whale)
 
     theta = math.atan2(ux, -uy)
@@ -217,12 +224,89 @@ def _yin_yang_is_yang(ux: float, uy: float) -> bool:
     return ux < 0.0
 
 
+_THETA_PIVOT = -0.35
+_R_PIVOT = 0.57
+_PIVOT_X = _R_PIVOT * math.sin(_THETA_PIVOT)
+_PIVOT_Y = -_R_PIVOT * math.cos(_THETA_PIVOT)
+
+
+def make_whale_patterns(seed: Optional[int] = None) -> List[Tuple[float, float, float, float, float, float, float, float]]:
+    """Generate two distinct random swimming steering profiles (turn_bias, amp1, f1, p1, amp2, f2, p2, target_speed)."""
+    rng = random.Random(seed)
+    sign1 = rng.choice((-1.0, 1.0))
+    # Give Whale 2 an opposing or strongly distinct turn tendency so they diverge cleanly
+    sign2 = -sign1 if rng.random() < 0.75 else sign1
+    patterns = []
+    for sign in (sign1, sign2):
+        patterns.append((
+            sign * rng.uniform(0.32, 0.78),
+            rng.uniform(0.55, 1.15),
+            rng.uniform(1.1, 2.2),
+            rng.uniform(0.0, 2.0 * math.pi),
+            rng.uniform(0.35, 0.75),
+            rng.uniform(2.3, 3.8),
+            rng.uniform(0.0, 2.0 * math.pi),
+            rng.uniform(0.52, 0.78),
+        ))
+    return patterns
+
+
+def eval_whale_pose(
+    dt: float,
+    base_rot: float,
+    orbit_omega: float,
+    pattern: Tuple[float, float, float, float, float, float, float, float],
+) -> Tuple[float, float, float, float]:
+    """Integrate (world_x, world_y, heading, arc_rad) smoothly from circular orbit at dt=0."""
+    wx0 = _PIVOT_X * math.cos(base_rot) - _PIVOT_Y * math.sin(base_rot)
+    wy0 = _PIVOT_X * math.sin(base_rot) + _PIVOT_Y * math.cos(base_rot)
+    heading = base_rot + _THETA_PIVOT
+
+    if dt <= 0.0:
+        return wx0, wy0, heading, 2.24
+
+    turn_bias, amp1, f1, p1, amp2, f2, p2, target_speed = pattern
+    wx, wy = wx0, wy0
+    step = 0.04
+    t = 0.0
+    last_turn = 0.0
+    while t < dt:
+        h = min(step, dt - t)
+        tm = t + 0.5 * h
+        ramp = _smoothstep(0.0, 0.9, tm)
+        last_turn = ramp * (
+            turn_bias + amp1 * math.sin(f1 * tm + p1) + amp2 * math.sin(f2 * tm + p2)
+        )
+        speed = _lerp(_R_PIVOT * orbit_omega, target_speed, _smoothstep(0.0, 1.2, tm))
+        heading += last_turn * h
+        wx += speed * math.cos(heading) * h
+        wy += speed * math.sin(heading) * h
+        t += h
+
+    arc_rad = _lerp(
+        2.24,
+        1.48 + 0.28 * math.sin(dt * 4.5 + p1) + 0.22 * _clamp(last_turn, -1.5, 1.5),
+        _smoothstep(0.0, 1.5, dt),
+    )
+    return wx, wy, heading, arc_rad
+
+
+def _to_whale_local(nx: float, ny: float, pose: Tuple[float, float, float, float]) -> Tuple[float, float]:
+    wx, wy, heading, _ = pose
+    dx, dy = nx - wx, ny - wy
+    delta = heading - _THETA_PIVOT
+    ca, sa = math.cos(-delta), math.sin(-delta)
+    return dx * ca - dy * sa + _PIVOT_X, dx * sa + dy * ca + _PIVOT_Y
+
+
 def _sample_yin_yang_whales(
     nx: float,
     ny: float,
     rot_rad: float,
     m_whale: float,
     border_thickness: float = 0.055,
+    pose1: Optional[Tuple[float, float, float, float]] = None,
+    pose2: Optional[Tuple[float, float, float, float]] = None,
 ) -> Tuple[str, str]:
     """Sample the Yin-Yang / 2-whales coordinate space, returning (char, ansi_color)."""
     ca = math.cos(-rot_rad)
@@ -239,8 +323,14 @@ def _sample_yin_yang_whales(
             return "#", FG_SILVER
         return ("@", FG_WHITE) if _yin_yang_is_yang(ux / inner_r, uy / inner_r) else (" ", "")
 
-    sdf1, b1, f1, s1, d1, bh1 = _single_overhead_whale(ux, uy, m_whale)
-    sdf2, b2, f2, s2, d2, bh2 = _single_overhead_whale(-ux, -uy, m_whale)
+    if pose1 is not None and pose2 is not None:
+        ux1, uy1 = _to_whale_local(nx, ny, pose1)
+        ux2, uy2 = _to_whale_local(nx, ny, pose2)
+        sdf1, b1, f1, s1, d1, bh1 = _single_overhead_whale(ux1, uy1, m_whale, arc_rad_override=pose1[3])
+        sdf2, b2, f2, s2, d2, bh2 = _single_overhead_whale(ux2, uy2, m_whale, arc_rad_override=pose2[3])
+    else:
+        sdf1, b1, f1, s1, d1, bh1 = _single_overhead_whale(ux, uy, m_whale)
+        sdf2, b2, f2, s2, d2, bh2 = _single_overhead_whale(-ux, -uy, m_whale)
 
     if m_whale < 1.0:
         r = math.hypot(ux, uy)
@@ -381,6 +471,8 @@ def sample_scene(
     rot_rad: float,
     m_whale: float,
     border_thickness: float = 0.055,
+    pose1: Optional[Tuple[float, float, float, float]] = None,
+    pose2: Optional[Tuple[float, float, float, float]] = None,
 ) -> Tuple[str, str]:
     """Sample a pixel across the full Eye -> Pupil Zoom -> Yin-Yang -> Whales scene."""
     PUPIL_R = 0.22
@@ -417,15 +509,22 @@ def sample_scene(
 
         # --- Inside the open eye ---
         # 1. Pupil region (contains the Yin-Yang / morphing whales!)
-        if r_eye <= PUPIL_R:
+        if r_eye <= PUPIL_R or pose1 is not None:
             px = ex / PUPIL_R
             py = ey / PUPIL_R
             ch, col = _sample_yin_yang_whales(
-                px, py, rot_rad=rot_rad, m_whale=m_whale, border_thickness=border_thickness
+                px,
+                py,
+                rot_rad=rot_rad,
+                m_whale=m_whale,
+                border_thickness=border_thickness,
+                pose1=pose1,
+                pose2=pose2,
             )
             if ch != " ":
                 return ch, col
-            return " ", ""
+            if r_eye <= PUPIL_R:
+                return " ", ""
 
         # Fade out iris/sclera into black space as camera finishes zooming into the pupil
         iris_visibility = 1.0 - _smoothstep(2.9, 4.4, zoom)
@@ -483,7 +582,13 @@ def sample_scene(
         px = ex / PUPIL_R
         py = ey / PUPIL_R
         return _sample_yin_yang_whales(
-            px, py, rot_rad=rot_rad, m_whale=m_whale, border_thickness=border_thickness
+            px,
+            py,
+            rot_rad=rot_rad,
+            m_whale=m_whale,
+            border_thickness=border_thickness,
+            pose1=pose1,
+            pose2=pose2,
         )
 
     # Outer periphery beyond eye_w -> green animal skin texture
@@ -547,26 +652,144 @@ def _draw_glowing_particles(
         canvas.set(col, row, core_ch, FG_GLOW_CORE)
 
 
+def _init_water_particles(seed: int = 99, count: int = 190) -> List[Tuple[float, float, float, float, float, int]]:
+    """Seeded blue water particles: (x_norm, y_phase, speed_y, drift_x, freq, kind)."""
+    rng = random.Random(seed)
+    pts = []
+    for _ in range(count):
+        pts.append((
+            rng.uniform(-1.0, 1.0),
+            rng.uniform(0.0, 1.0),
+            rng.uniform(0.18, 0.45),
+            rng.uniform(-0.14, 0.14),
+            rng.uniform(1.8, 4.2),
+            rng.randint(0, 3),
+        ))
+    return pts
+
+
+_WATER_PARTICLES = _init_water_particles()
+
+
+def _draw_water_flood(
+    canvas: Canvas,
+    elapsed: float,
+    water_progress: float,
+    cx: float,
+    cy: float,
+    scale_x: float,
+    scale_y: float,
+) -> None:
+    """Flood the screen from below with rushing blue water particles & waves behind whales."""
+    if water_progress <= 0.01:
+        return
+
+    max_nx = (canvas.width / 2.0) / scale_x
+    # Rising ocean level from bottom (+1.18) up past top (-1.28)
+    base_wave_y = _lerp(1.18, -1.28, water_progress)
+
+    # 1. Flowing ocean currents & foaming wave front on empty background cells
+    for row in range(canvas.height):
+        ny = (row - cy) / scale_y
+        for col in range(canvas.width):
+            if canvas.grid[row][col] != " ":
+                continue
+            nx = (col - cx) / scale_x
+            crest_y = (
+                base_wave_y
+                + 0.09 * math.sin(nx * 4.2 + elapsed * 5.2)
+                + 0.05 * math.cos(nx * 8.5 - elapsed * 3.8)
+            )
+            if ny < crest_y:
+                continue
+
+            depth = ny - crest_y
+            # Foaming surging crest right at the leading flood edge
+            if water_progress < 0.98 and depth < 0.14:
+                ripple = math.sin(nx * 14.0 + elapsed * 9.0 + ny * 6.0)
+                if depth < 0.055:
+                    canvas.set(col, row, "^" if ripple > 0.2 else "~", FG_WATER_FOAM)
+                elif ripple > 0.0:
+                    canvas.set(col, row, "*" if ripple > 0.65 else "~", FG_WATER_SPARK)
+                else:
+                    canvas.set(col, row, "o", FG_WATER_BRIGHT)
+                continue
+
+            # Swirling underwater blue current texture
+            flow = math.sin(nx * 3.8 - elapsed * 2.6 + math.sin(ny * 4.5 + elapsed * 1.4))
+            shimmer = 0.5 + 0.5 * math.sin(nx * 7.1 + ny * 9.3 + elapsed * 3.2)
+            if flow > 0.65 and shimmer > 0.45:
+                canvas.set(col, row, "~", FG_WATER_BRIGHT if shimmer > 0.75 else FG_WATER_MID)
+            elif flow < -0.55 and shimmer > 0.55:
+                canvas.set(col, row, "-", FG_WATER_DEEP)
+            elif shimmer > 0.82:
+                canvas.set(col, row, ".", FG_WATER_SPARK)
+            elif shimmer > 0.66:
+                canvas.set(col, row, ":", FG_WATER_DEEP)
+
+    # 2. Seeded blue water droplets & bubbles surging across the screen
+    for x_norm, y_phase, speed_y, drift_x, freq, kind in _WATER_PARTICLES:
+        # Particles surge upward during flood, then drift gracefully in currents
+        prog = (y_phase + elapsed * speed_y) % 1.0
+        ny = _lerp(1.12, -1.12, prog)
+        nx = ((x_norm + drift_x * elapsed + 0.06 * math.sin(elapsed * freq + y_phase * 6.28) + 1.0) % 2.0) - 1.0
+        nx *= max_nx
+
+        crest_y = base_wave_y + 0.09 * math.sin(nx * 4.2 + elapsed * 5.2)
+        if ny < crest_y:
+            continue
+
+        col = int(round(cx + nx * scale_x))
+        row = int(round(cy + ny * scale_y))
+        if not (0 <= col < canvas.width and 0 <= row < canvas.height):
+            continue
+
+        existing = canvas.grid[row][col]
+        # Never overwrite the Fire or Ice whales
+        if existing in ("@", "#", ":", "o", "~", "+") and canvas.colors[row][col] in (
+            FG_FIRE_BRIGHT, FG_FIRE_EDGE, FG_FIRE_GOLD, FG_FIRE_SPARK,
+            FG_ICE_BRIGHT, FG_ICE_EDGE, FG_ICE_FROST, FG_ICE_DEEP,
+            FG_WHITE, FG_SILVER,
+        ):
+            continue
+
+        if kind == 0:
+            canvas.set(col, row, "o", FG_WATER_FOAM if water_progress < 0.9 else FG_WATER_SPARK)
+        elif kind == 1:
+            canvas.set(col, row, "~", FG_WATER_BRIGHT)
+        elif kind == 2:
+            canvas.set(col, row, "*", FG_WATER_SPARK)
+        else:
+            canvas.set(col, row, ".", FG_WATER_MID)
+
+
 def timeline_params(
     elapsed: float,
     eye_duration: float = 3.6,
     zoom_duration: float = 3.2,
     morph_duration: float = 5.6,
-) -> Tuple[float, float, float, float]:
-    """Map elapsed seconds -> (zoom, blink_open, rot_rad, m_whale).
+    orbit_hold_duration: float = 5.0,
+    flood_duration: float = 2.8,
+) -> Tuple[float, float, float, float, float, float]:
+    """Map elapsed seconds -> (zoom, blink_open, rot_rad, m_whale, water_progress, free_dt).
 
     Timeline:
-      0.0 -> eye_duration:           Massive green eye blinks twice
-      + zoom_duration:               Smooth exponential zoom into Yin-Yang pupil
-      + morph_duration:              Yin-Yang spins and morphs into 2 overhead whales
-      afterwards:                    Overhead whales swim in circles forever
+      0.0 -> 3.6s:    Massive green eye blinks twice
+      3.6 -> 6.8s:    Smooth exponential zoom into Yin-Yang pupil
+      6.8 -> 12.4s:   Yin-Yang spins and morphs into 2 overhead whales
+      12.4 -> 17.4s:  Whales keep spinning in circles for 5 seconds
+      17.4 -> 20.2s:  Blue water particles flood the screen
+      19.4s+:         Whales detach and swim away in random different patterns
     """
     t_zoom_start = eye_duration
     t_morph_start = t_zoom_start + zoom_duration
     t_orbit_start = t_morph_start + morph_duration
+    t_flood_start = t_orbit_start + orbit_hold_duration
+    t_scatter_start = t_flood_start + flood_duration * 0.70
 
     PUPIL_R = 0.22
-    TARGET_ZOOM = 1.0 / PUPIL_R  # ~4.545x so pupil r=0.22 becomes r=1.0
+    TARGET_ZOOM = 1.0 / PUPIL_R
+    ORBIT_OMEGA = 2.0 * math.pi * 0.22
 
     # --- 1. Blinking during eye phase ---
     blink_open = 1.0
@@ -574,7 +797,6 @@ def timeline_params(
         for b_center in (0.95, 2.35):
             dt = abs(elapsed - b_center)
             if dt < 0.24:
-                # Smooth close & reopen
                 blink_open = min(blink_open, _smoothstep(0.02, 0.24, dt))
 
     # --- 2. Exponential zoom into the pupil ---
@@ -586,21 +808,26 @@ def timeline_params(
     else:
         zoom = TARGET_ZOOM
 
-    # --- 3. Spin & morph Yin-Yang -> Overhead Whales ---
+    # --- 3. Spin & morph Yin-Yang -> Overhead Whales -> 5s spin -> Scatter ---
     if elapsed <= t_morph_start:
         rot_rad = 0.0
         m_whale = 0.0
     elif elapsed < t_orbit_start:
         mp = (elapsed - t_morph_start) / morph_duration
-        # Spin ramps up smoothly during morph
         rot_rad = 2.0 * math.pi * 0.95 * (mp * mp if mp < 0.35 else (0.1225 + (mp - 0.35) * 1.35))
         m_whale = _smoothstep(0.18, 0.88, mp)
     else:
-        extra = elapsed - t_orbit_start
-        rot_rad = 2.0 * math.pi * (0.95 + extra * 0.22)
+        extra = min(elapsed, t_scatter_start) - t_orbit_start
+        rot_rad = 2.0 * math.pi * 0.95 + extra * ORBIT_OMEGA
         m_whale = 1.0
 
-    return zoom, blink_open, rot_rad, m_whale
+    # --- 4. Blue water flood ---
+    water_progress = _smoothstep(t_flood_start, t_flood_start + flood_duration, elapsed)
+
+    # --- 5. Free swimming elapsed time ---
+    free_dt = max(0.0, elapsed - t_scatter_start)
+
+    return zoom, blink_open, rot_rad, m_whale, water_progress, free_dt
 
 
 def render_scene(
@@ -610,7 +837,10 @@ def render_scene(
     blink_open: float,
     rot_rad: float,
     m_whale: float,
+    water_progress: float = 0.0,
+    free_dt: float = 0.0,
     elapsed: float = 0.0,
+    whale_patterns: Optional[List[Tuple[float, float, float, float, float, float, float, float]]] = None,
     radius: Optional[float] = None,
     char_aspect: float = DEFAULT_CHAR_ASPECT,
     use_color: bool = True,
@@ -635,6 +865,14 @@ def render_scene(
     max_nx = (canvas.width / 2.0) / scale_x
     border_thickness = max(0.055, 0.65 / scale_y)
 
+    pose1 = None
+    pose2 = None
+    if free_dt > 0.0 and m_whale >= 0.99:
+        patterns = whale_patterns or make_whale_patterns(seed=42)
+        orbit_omega = 2.0 * math.pi * 0.22
+        pose1 = eval_whale_pose(free_dt, rot_rad, orbit_omega, patterns[0])
+        pose2 = eval_whale_pose(free_dt, rot_rad + math.pi, orbit_omega, patterns[1])
+
     for row in range(canvas.height):
         ny = (row - cy) / scale_y
         for col in range(canvas.width):
@@ -648,9 +886,21 @@ def render_scene(
                 rot_rad=rot_rad,
                 m_whale=m_whale,
                 border_thickness=border_thickness,
+                pose1=pose1,
+                pose2=pose2,
             )
             if ch != canvas.fill or color:
                 canvas.set(col, row, ch, color)
+
+    _draw_water_flood(
+        canvas,
+        elapsed=elapsed,
+        water_progress=water_progress,
+        cx=cx,
+        cy=cy,
+        scale_x=scale_x,
+        scale_y=scale_y,
+    )
 
     _draw_glowing_particles(
         canvas,
@@ -672,7 +922,7 @@ def get_terminal_size() -> Tuple[int, int]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Animate a blinking green eye zooming into a Yin-Yang pupil -> two circling overhead whales."
+        description="Animate a blinking green eye -> Yin-Yang -> circling Fire & Ice whales -> water flood & scatter."
     )
     parser.add_argument(
         "--fps",
@@ -693,6 +943,12 @@ def main() -> None:
         help="Character height-to-width ratio (default: 2.0).",
     )
     parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Optional random seed for the whales' escape patterns.",
+    )
+    parser.add_argument(
         "--no-color",
         action="store_true",
         help="Disable ANSI colors.",
@@ -705,6 +961,7 @@ def main() -> None:
     args = parser.parse_args()
 
     use_color = not args.no_color
+    whale_patterns = make_whale_patterns(seed=args.seed)
 
     if args.stages:
         cols, rows = get_terminal_size()
@@ -713,11 +970,13 @@ def main() -> None:
             ("Stage 2: Eye Blinking (Closed)", 0.95),
             ("Stage 3: Zooming Into Yin-Yang Pupil", 5.2),
             ("Stage 4: Revealed Yin-Yang", 6.8),
-            ("Stage 5: Morphing Into Overhead Whales", 9.6),
-            ("Stage 6: Two Overhead Whales Circling", 14.0),
+            ("Stage 5: Morphing Into Fire & Ice Whales", 9.6),
+            ("Stage 6: Circling Whales (5s Spin)", 15.0),
+            ("Stage 7: Blue Water Flooding Screen", 19.0),
+            ("Stage 8: Whales Swimming Away in Random Patterns", 21.8),
         ]
         for title, t_val in stages:
-            zoom, blink_open, rot_rad, m_whale = timeline_params(t_val)
+            zoom, blink_open, rot_rad, m_whale, water_p, free_dt = timeline_params(t_val)
             print(f"=== {title} (t={t_val}s) ===")
             lines = render_scene(
                 cols,
@@ -727,6 +986,9 @@ def main() -> None:
                 rot_rad=rot_rad,
                 m_whale=m_whale,
                 elapsed=t_val,
+                water_progress=water_p,
+                free_dt=free_dt,
+                whale_patterns=whale_patterns,
                 radius=args.radius or 10.0,
                 char_aspect=args.aspect,
                 use_color=use_color and sys.stdout.isatty(),
@@ -753,7 +1015,7 @@ def main() -> None:
             if canvas.width != target_w or canvas.height != target_h:
                 canvas = Canvas(target_w, target_h)
 
-            zoom, blink_open, rot_rad, m_whale = timeline_params(elapsed)
+            zoom, blink_open, rot_rad, m_whale, water_p, free_dt = timeline_params(elapsed)
             lines = render_scene(
                 cols,
                 rows,
@@ -762,6 +1024,9 @@ def main() -> None:
                 rot_rad=rot_rad,
                 m_whale=m_whale,
                 elapsed=elapsed,
+                water_progress=water_p,
+                free_dt=free_dt,
+                whale_patterns=whale_patterns,
                 radius=args.radius,
                 char_aspect=args.aspect,
                 use_color=use_color,
